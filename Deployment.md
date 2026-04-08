@@ -1,5 +1,128 @@
 # Deployment
 
+## Pre-Deployment Checklist
+
+Before deploying TicketPulse, make sure you have the following ready:
+
+- [ ] **Docker** and **Docker Compose** installed on the target host
+- [ ] **Google OAuth credentials** (Client ID and Client Secret) from the [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
+- [ ] **Authorized redirect URI** added in Google Cloud Console pointing to your production URL (e.g., `https://ticketpulse.example.com/auth/google/callback`)
+- [ ] **Zendesk API credentials** (subdomain, agent email, API key) -- these can be configured after first launch via the setup wizard
+- [ ] **Slack app** with Bot Token and App-Level Token (Socket Mode enabled) -- also configurable after first launch
+- [ ] A **domain or hostname** for the application (TicketPulse binds to localhost by default and expects a reverse proxy for external access)
+- [ ] A **reverse proxy** (nginx, Caddy, Traefik, etc.) configured for TLS termination if serving over HTTPS
+
+## Step-by-Step Deployment
+
+### 1. Prepare the host
+
+Clone the repository or copy the deployment files to your server:
+
+```bash
+git clone https://github.com/TylerConlee/TicketPulse.git
+cd TicketPulse
+```
+
+If you only need the deployment files (no source build), you just need `docker-compose.yml` and a `.env` file.
+
+### 2. Create the environment file
+
+Copy the example and fill in your values:
+
+```bash
+cp .env.example .env
+```
+
+At minimum, set the required variables:
+
+```env
+GOOGLE_CLIENT_ID=your-google-client-id
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+SESSION_KEY=<generate with: openssl rand -base64 32>
+BASE_URL=https://ticketpulse.example.com
+```
+
+Generate a strong session key:
+
+```bash
+openssl rand -base64 32
+```
+
+Paste the output as the `SESSION_KEY` value. See [[Configuration]] for the full list of environment variables.
+
+### 3. Build or pull the image
+
+**Option A: Pull the pre-built image from Docker Hub:**
+
+```bash
+docker pull tylerconlee/ticketpulse:latest
+```
+
+The CI pipeline automatically pushes `tylerconlee/ticketpulse:latest` to Docker Hub on every push to `main`.
+
+**Option B: Build from source:**
+
+```bash
+docker compose build
+```
+
+Or directly:
+
+```bash
+docker build -t tylerconlee/ticketpulse:latest .
+```
+
+### 4. Start the application
+
+```bash
+docker compose up -d
+```
+
+This starts TicketPulse in the background with all the production-hardened settings from `docker-compose.yml`.
+
+### 5. Verify the deployment
+
+Check that the container is running and healthy:
+
+```bash
+docker compose ps
+```
+
+The `STATUS` column should show `Up` and eventually `(healthy)` after the health check passes (up to 40 seconds after start).
+
+Test the health endpoint directly:
+
+```bash
+curl http://localhost:8080/healthz
+```
+
+Expected response:
+
+```json
+{"status":"ok"}
+```
+
+Check application logs for any startup errors:
+
+```bash
+docker compose logs -f ticketpulse
+```
+
+### 6. Complete the setup wizard
+
+Open your browser and navigate to your `BASE_URL` (e.g., `https://ticketpulse.example.com`). You will be prompted to sign in with Google OAuth.
+
+The **first user to sign in** is automatically granted the admin role. After login, the setup wizard at `/setup` walks you through configuring:
+
+1. **Zendesk credentials** -- subdomain, agent email, API key (use "Test Connection" to verify)
+2. **Slack credentials** -- Bot Token and App-Level Token (use "Test Connection" to verify)
+
+Once both integrations are saved, TicketPulse automatically starts Slack Socket Mode, Zendesk polling, and the daily summary scheduler. No restart is required.
+
+### 7. Create additional users
+
+Navigate to **Admin > User Management** to add other users. Users must be pre-created by an admin before they can log in via Google OAuth.
+
 ## Docker
 
 ### Building the Image
@@ -11,7 +134,7 @@ docker build -t tylerconlee/ticketpulse:latest .
 The Dockerfile uses a multi-stage build:
 
 1. **Builder stage** (`golang:1.25`): Compiles a statically linked binary with `CGO_ENABLED=0` and stripped debug symbols (`-ldflags="-s -w"`).
-2. **Runtime stage** (`alpine:3.22`): Minimal image with `ca-certificates` and `wget` for health checks. Runs as a non-root `appuser`.
+2. **Runtime stage** (`alpine:3.22`): Minimal image with `ca-certificates` and `wget` for health checks. Runs as a non-root `appuser`. The `/data` directory is pre-created with correct ownership for the database volume.
 
 ### Running with Docker
 
@@ -90,6 +213,87 @@ docker compose up -d
 | `no-new-privileges` | Prevents privilege escalation inside the container |
 | Resource limits | Caps CPU at 1 core, memory at 512MB |
 | Health check | Verifies the `/healthz` endpoint every 30 seconds |
+
+## Updating TicketPulse
+
+To update to a new version:
+
+### Using a pre-built image
+
+```bash
+docker compose pull
+docker compose up -d
+```
+
+### Building from source
+
+```bash
+git pull origin main
+docker compose build
+docker compose up -d
+```
+
+After updating, check the logs for any migration messages -- database migrations run automatically on startup:
+
+```bash
+docker compose logs -f ticketpulse
+```
+
+If the update includes a schema migration, it will be applied before the application begins serving requests. Existing data is preserved.
+
+**Important:** Never change `SESSION_KEY` during an update. If the session key changes, all encrypted configuration values (Zendesk API key, Slack tokens) become undecryptable and must be re-entered through the admin UI.
+
+## Backup and Restore
+
+### Backing up the database
+
+The SQLite database is stored in the `ticketpulse-data` Docker volume at `/data/ticketpulse.db`. To create a backup:
+
+```bash
+# Stop the container to ensure a consistent backup
+docker compose stop ticketpulse
+
+# Copy the database from the volume
+docker run --rm \
+  -v ticketpulse-data:/data \
+  -v $(pwd)/backups:/backups \
+  alpine cp /data/ticketpulse.db /backups/ticketpulse-$(date +%Y%m%d-%H%M%S).db
+
+# Restart the container
+docker compose start ticketpulse
+```
+
+Alternatively, if you want a backup without stopping the container (SQLite WAL mode supports this, though stopping is safer):
+
+```bash
+docker compose exec ticketpulse cp /data/ticketpulse.db /tmp/ticketpulse-backup.db
+docker compose cp ticketpulse:/tmp/ticketpulse-backup.db ./backups/
+```
+
+### Restoring from a backup
+
+```bash
+# Stop the container
+docker compose stop ticketpulse
+
+# Copy the backup into the volume
+docker run --rm \
+  -v ticketpulse-data:/data \
+  -v $(pwd)/backups:/backups \
+  alpine cp /backups/ticketpulse-YYYYMMDD-HHMMSS.db /data/ticketpulse.db
+
+# Restart the container
+docker compose start ticketpulse
+```
+
+### Scheduled backups
+
+For automated backups, add a cron job on the host:
+
+```bash
+# Daily backup at 2:00 AM, keeping the last 30 days
+0 2 * * * cd /path/to/TicketPulse && docker run --rm -v ticketpulse-data:/data -v /path/to/backups:/backups alpine cp /data/ticketpulse.db /backups/ticketpulse-$(date +\%Y\%m\%d).db && find /path/to/backups -name "ticketpulse-*.db" -mtime +30 -delete
+```
 
 ## Production Considerations
 
@@ -179,3 +383,20 @@ On receiving SIGINT or SIGTERM, TicketPulse:
 1. Cancels the application context (stops polling, scheduler, Socket Mode)
 2. Gracefully shuts down the HTTP server with a 30-second timeout
 3. Closes the database connection
+
+### Logging in Production
+
+For production deployments, structured JSON logs are recommended:
+
+```env
+GO_ENV=production
+LOG_FORMAT=json
+```
+
+To write logs to a file in addition to stdout:
+
+```env
+LOG_FILE=/tmp/ticketpulse.log
+```
+
+When running in Docker, logs are also available via `docker compose logs`. The `/tmp` directory is mounted as a `tmpfs` volume, so log files written there do not persist across restarts. For persistent log files, mount an additional volume or rely on `docker compose logs` and your container runtime's log driver.
